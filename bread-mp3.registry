@@ -1,0 +1,6 @@
+app_id=io.github.edr-xix.breadmp3
+name=mp3 player
+exec=/opt/bin/bread-app-run /opt/lib/bread-mp3/bread-mp3 --daemon
+extensions=.mp3
+menu=mp3 player
+service=bread_mp3

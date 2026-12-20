@@ -1,0 +1,8 @@
+bread-sdk/
+bread-mp3
+dist/
+src.bak/
+openbread-recipe/
+__pycache__/
+__pycache__/
+.DS_Store
