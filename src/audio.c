@@ -13,6 +13,17 @@
 #include <time.h>
 #include <unistd.h>
 
+enum {
+    AUDIO_READ_SAMPLES = MINIMP3_MAX_SAMPLES_PER_FRAME * 2,
+    AUDIO_WORK_SAMPLES = AUDIO_READ_SAMPLES + 16,
+    AUDIO_OUT_SAMPLES  = AUDIO_READ_SAMPLES + 512,
+    AUDIO_CLOCK_PROBES = 10
+};
+
+static double abs_d(double x) {
+    return x < 0.0 ? -x : x;
+}
+
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_log_fp = NULL;
 
@@ -193,7 +204,7 @@ static int out_open_pulse(AudioOut *out, int rate, int channels, const char *tit
     uint32_t bytes_per_sec = (uint32_t)rate * (uint32_t)channels * 2U;
     pa_buffer_attr_abi attr;
     attr.maxlength = (uint32_t)-1;
-    attr.tlength = bytes_per_sec / 5U; /* ~200 ms latency */
+    attr.tlength = (bytes_per_sec * 2U) / 5U; /* ~400 ms client buffer */
     attr.prebuf = (uint32_t)-1;
     attr.minreq = (uint32_t)-1;
     attr.fragsize = (uint32_t)-1;
@@ -220,8 +231,8 @@ static int out_open_pulse(AudioOut *out, int rate, int channels, const char *tit
             &err);
         if (pa) {
             out->pa = pa;
-            app_log("audio: opened pulse server=%s (%d Hz, %d ch)",
-                    servers[i] ? servers[i] : "default", rate, channels);
+            app_log("audio: opened pulse server=%s (%d Hz, %d ch, tlength=%u)",
+                    servers[i] ? servers[i] : "default", rate, channels, attr.tlength);
             return 0;
         }
         last_err = err;
@@ -254,7 +265,7 @@ static int out_open_alsa(AudioOut *out, int rate, int channels,
                                 (unsigned int)channels,
                                 (unsigned int)rate,
                                 1,
-                                200000);
+                                400000);
         if (rc < 0) {
             app_log("audio: alsa %s set_params failed: %s", devs[i], snd_strerror(rc));
             snd_pcm_close(pcm);
@@ -269,6 +280,101 @@ static int out_open_alsa(AudioOut *out, int rate, int channels,
 
     snprintf(err_out, err_cap, "%s: %s", last_dev, snd_strerror(last_err));
     return -1;
+}
+
+static int read_hw_params_rate(unsigned int *nom_out, unsigned int *num_out, unsigned int *den_out) {
+    FILE *fp = fopen("/proc/asound/card0/pcm0p/sub0/hw_params", "r");
+    if (!fp) return 0;
+
+    char line[128];
+    int found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned int nom = 0, num = 0, den = 0;
+        if (sscanf(line, "rate: %u (%u/%u)", &nom, &num, &den) == 3 &&
+            nom > 0 && num > 0 && den > 0) {
+            *nom_out = nom;
+            *num_out = num;
+            *den_out = den;
+            found = 1;
+            break;
+        }
+        if (sscanf(line, "rate: %u", &nom) == 1 && nom > 0) {
+            *nom_out = nom;
+            *num_out = nom;
+            *den_out = 1;
+            found = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+typedef struct {
+    double phase;
+    mp3d_sample_t hist[3][2];
+} Resampler;
+
+static void rs_reset(Resampler *rs) {
+    rs->phase = 0.0;
+    memset(rs->hist, 0, sizeof(rs->hist));
+}
+
+static mp3d_sample_t hermite_sample(mp3d_sample_t y0, mp3d_sample_t y1,
+                                    mp3d_sample_t y2, mp3d_sample_t y3,
+                                    float t) {
+    float c0 = (float)y1;
+    float c1 = 0.5f * ((float)y2 - (float)y0);
+    float c2 = (float)y0 - 2.5f * (float)y1 + 2.0f * (float)y2 - 0.5f * (float)y3;
+    float c3 = 0.5f * ((float)y3 - (float)y0) + 1.5f * ((float)y1 - (float)y2);
+    float v = ((c3 * t + c2) * t + c1) * t + c0;
+    if (v > 32767.0f) return 32767;
+    if (v < -32768.0f) return -32768;
+    return (mp3d_sample_t)(v + (v >= 0.0f ? 0.5f : -0.5f));
+}
+
+static size_t rs_process(Resampler *rs,
+                         const mp3d_sample_t *in, size_t in_frames, int ch,
+                         double ratio,
+                         mp3d_sample_t *work,
+                         mp3d_sample_t *out, size_t out_max_frames) {
+    if (in_frames == 0 || (ch != 1 && ch != 2) || ratio <= 0.0) return 0;
+
+    for (int h = 0; h < 3; h++) {
+        for (int c = 0; c < ch; c++) {
+            work[(size_t)h * (size_t)ch + (size_t)c] = rs->hist[h][c];
+        }
+    }
+    memcpy(work + 3 * (size_t)ch, in, in_frames * (size_t)ch * sizeof(mp3d_sample_t));
+
+    double step = 1.0 / ratio;
+    size_t out_frames = 0;
+    double pos = rs->phase < 0.0 ? 0.0 : rs->phase;
+
+    while (pos < (double)in_frames && out_frames < out_max_frames) {
+        size_t idx = (size_t)pos;
+        float t = (float)(pos - (double)idx);
+        for (int c = 0; c < ch; c++) {
+            mp3d_sample_t y0 = work[(idx + 0) * (size_t)ch + (size_t)c];
+            mp3d_sample_t y1 = work[(idx + 1) * (size_t)ch + (size_t)c];
+            mp3d_sample_t y2 = work[(idx + 2) * (size_t)ch + (size_t)c];
+            mp3d_sample_t y3 = work[(idx + 3) * (size_t)ch + (size_t)c];
+            out[out_frames * (size_t)ch + (size_t)c] = hermite_sample(y0, y1, y2, y3, t);
+        }
+        out_frames++;
+        pos += step;
+    }
+
+    rs->phase = (pos >= (double)in_frames) ? (pos - (double)in_frames) : 0.0;
+
+    for (int h = 0; h < 3; h++) {
+        size_t wf = in_frames + (size_t)h;
+        for (int c = 0; c < ch; c++) {
+            rs->hist[h][c] = work[wf * (size_t)ch + (size_t)c];
+        }
+    }
+
+    return out_frames * (size_t)ch;
 }
 
 static pthread_t g_thread;
@@ -297,6 +403,9 @@ static int g_start_paused = 0;
 static int g_need_seek = 0;
 static uint64_t g_seek_sample = 0;
 
+static AudioClockInfo g_clock;
+static int g_clock_fix_enabled = 0;
+
 static void extract_title(const char *path, char *out, size_t cap) {
     const char *slash = strrchr(path, '/');
     const char *base = slash ? slash + 1 : path;
@@ -320,10 +429,52 @@ static void apply_volume(mp3d_sample_t *buf, size_t samples, int vol_pct) {
     }
 }
 
+static void probe_hw_clock(int *probes_left) {
+    if (*probes_left > 0) {
+        (*probes_left)--;
+        return;
+    }
+    unsigned int nom = 0, num = 0, den = 0;
+    if (!read_hw_params_rate(&nom, &num, &den)) {
+        *probes_left = 2;
+        return;
+    }
+    double ratio = ((double)num / (double)den) / (double)nom;
+    int valid = (ratio >= 0.95 && ratio <= 1.05);
+    int drifted = valid && (abs_d(ratio - 1.0) >= 0.002);
+    double safe_ratio = valid ? ratio : 1.0;
+    double drift_pct = valid ? (ratio - 1.0) * 100.0 : 0.0;
+
+    pthread_mutex_lock(&g_lock);
+    int changed = (!g_clock.detected || g_clock.nominal != nom ||
+                   g_clock.num != num || g_clock.den != den);
+    g_clock.detected = 1;
+    g_clock.drifted = drifted;
+    g_clock.nominal = nom;
+    g_clock.num = num;
+    g_clock.den = den;
+    g_clock.ratio = safe_ratio;
+    g_clock.drift_pct = drift_pct;
+    pthread_mutex_unlock(&g_lock);
+
+    if (changed) {
+        app_log("audio: hw clock nominal=%u actual=%u/%u ratio=%.6f drift=%.2f%% drifted=%d",
+                nom, num, den, safe_ratio, drift_pct, drifted);
+    }
+    *probes_left = 10;
+}
+
 static void *audio_thread(void *arg) {
     (void)arg;
     AudioOut out = { NULL, NULL };
-    mp3d_sample_t buf[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
+    mp3d_sample_t buf[AUDIO_READ_SAMPLES];
+    mp3d_sample_t rs_work[AUDIO_WORK_SAMPLES];
+    mp3d_sample_t rs_out[AUDIO_OUT_SAMPLES];
+    Resampler rs;
+    rs_reset(&rs);
+    int prev_rs_active = 0;
+    double prev_rs_ratio = 1.0;
+    int clock_probes_left = 0;
     int was_paused = 0;
 
     while (1) {
@@ -356,6 +507,10 @@ static void *audio_thread(void *arg) {
             pthread_mutex_unlock(&g_lock);
 
             out_close(&out);
+            rs_reset(&rs);
+            prev_rs_active = 0;
+            prev_rs_ratio = 1.0;
+            clock_probes_left = 0;
             if (g_dec_open) { mp3dec_ex_close(&g_dec); g_dec_open = 0; }
 
             app_log("audio: loading %s start=%.1f paused=%d", path_copy, start_sec, start_paused);
@@ -415,6 +570,7 @@ static void *audio_thread(void *arg) {
             pthread_mutex_unlock(&g_lock);
             mp3dec_ex_seek(&g_dec, target);
             out_flush(&out);
+            rs_reset(&rs);
             pthread_mutex_lock(&g_lock);
             g_cur_sample = target;
             pthread_mutex_unlock(&g_lock);
@@ -425,6 +581,9 @@ static void *audio_thread(void *arg) {
         int paused = g_paused;
         int ch = g_channels > 0 ? g_channels : 2;
         int vol = g_volume_pct;
+        int rs_active = (g_clock_fix_enabled && g_clock.detected && g_clock.drifted &&
+                         (ch == 1 || ch == 2));
+        double rs_ratio = rs_active ? g_clock.ratio : 1.0;
         pthread_mutex_unlock(&g_lock);
 
         if (paused && !was_paused) {
@@ -439,7 +598,17 @@ static void *audio_thread(void *arg) {
             continue;
         }
 
-        size_t read_n = mp3dec_ex_read(&g_dec, buf, (size_t)MINIMP3_MAX_SAMPLES_PER_FRAME);
+        if (rs_active != prev_rs_active) {
+            rs_reset(&rs);
+            prev_rs_active = rs_active;
+            prev_rs_ratio = rs_ratio;
+            app_log("audio: clock resampler active=%d ratio=%.6f", rs_active, rs_ratio);
+        } else if (abs_d(rs_ratio - prev_rs_ratio) > 1e-7) {
+            prev_rs_ratio = rs_ratio;
+            app_log("audio: clock resampler ratio=%.6f", rs_ratio);
+        }
+
+        size_t read_n = mp3dec_ex_read(&g_dec, buf, (size_t)AUDIO_READ_SAMPLES);
         read_n -= read_n % (size_t)ch;
         if (read_n == 0) {
             out_drain(&out);
@@ -452,9 +621,26 @@ static void *audio_thread(void *arg) {
 
         apply_volume(buf, read_n, vol);
 
+        const mp3d_sample_t *write_ptr = buf;
+        size_t write_samples = read_n;
+        if (rs_active) {
+            size_t in_frames = read_n / (size_t)ch;
+            size_t out_max_frames = (size_t)AUDIO_OUT_SAMPLES / (size_t)ch;
+            write_samples = rs_process(&rs, buf, in_frames, ch, rs_ratio,
+                                       rs_work, rs_out, out_max_frames);
+            write_ptr = rs_out;
+        }
+
+        if (write_samples == 0) {
+            pthread_mutex_lock(&g_lock);
+            g_cur_sample += read_n;
+            pthread_mutex_unlock(&g_lock);
+            continue;
+        }
+
         if (out.pa) {
             int err = 0;
-            if (g_pa_api.s_write(out.pa, buf, read_n * sizeof(mp3d_sample_t), &err) < 0) {
+            if (g_pa_api.s_write(out.pa, write_ptr, write_samples * sizeof(mp3d_sample_t), &err) < 0) {
                 app_log("audio: pulse write failed: %s (%d)", pa_err_str(err), err);
                 pthread_mutex_lock(&g_lock);
                 g_playing = 0;
@@ -462,11 +648,12 @@ static void *audio_thread(void *arg) {
                 pthread_mutex_unlock(&g_lock);
                 continue;
             }
+            probe_hw_clock(&clock_probes_left);
             pthread_mutex_lock(&g_lock);
             g_cur_sample += read_n;
             pthread_mutex_unlock(&g_lock);
         } else if (out.alsa) {
-            snd_pcm_sframes_t total_frames = (snd_pcm_sframes_t)(read_n / (size_t)ch);
+            snd_pcm_sframes_t total_frames = (snd_pcm_sframes_t)(write_samples / (size_t)ch);
             snd_pcm_sframes_t offset = 0;
             while (offset < total_frames) {
                 pthread_mutex_lock(&g_lock);
@@ -476,7 +663,7 @@ static void *audio_thread(void *arg) {
 
                 snd_pcm_sframes_t w = snd_pcm_writei(
                     out.alsa,
-                    buf + (size_t)offset * (size_t)ch,
+                    write_ptr + (size_t)offset * (size_t)ch,
                     (snd_pcm_uframes_t)(total_frames - offset));
                 if (w < 0) {
                     if (snd_pcm_recover(out.alsa, (int)w, 1) < 0) {
@@ -487,8 +674,16 @@ static void *audio_thread(void *arg) {
                 }
                 offset += w;
             }
+            if (offset > 0) {
+                probe_hw_clock(&clock_probes_left);
+            }
+            uint64_t done_in = (uint64_t)read_n;
+            if (offset < total_frames && total_frames > 0) {
+                uint64_t in_frames = (uint64_t)(read_n / (size_t)ch);
+                done_in = (in_frames * (uint64_t)offset / (uint64_t)total_frames) * (uint64_t)ch;
+            }
             pthread_mutex_lock(&g_lock);
-            g_cur_sample += (uint64_t)offset * (uint64_t)ch;
+            g_cur_sample += done_in;
             pthread_mutex_unlock(&g_lock);
         }
     }
@@ -634,4 +829,25 @@ void audio_copy_error(char *out, size_t cap) {
     pthread_mutex_lock(&g_lock);
     snprintf(out, cap, "%s", g_error);
     pthread_mutex_unlock(&g_lock);
+}
+
+int audio_get_clock_info(AudioClockInfo *out) {
+    pthread_mutex_lock(&g_lock);
+    int detected = g_clock.detected;
+    if (out) *out = g_clock;
+    pthread_mutex_unlock(&g_lock);
+    return detected;
+}
+
+void audio_set_clock_fix_enabled(int enabled) {
+    pthread_mutex_lock(&g_lock);
+    g_clock_fix_enabled = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
+int audio_get_clock_fix_enabled(void) {
+    pthread_mutex_lock(&g_lock);
+    int v = g_clock_fix_enabled;
+    pthread_mutex_unlock(&g_lock);
+    return v;
 }

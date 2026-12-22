@@ -18,7 +18,8 @@ typedef enum {
     VIEW_PICKER,
     VIEW_TITLE,
     VIEW_TIME,
-    VIEW_PROGRESS
+    VIEW_PROGRESS,
+    VIEW_CLOCK_PROMPT
 } AppView;
 
 typedef enum {
@@ -56,6 +57,7 @@ enum {
     MENU_REPEAT,
     MENU_SHUFFLE,
     MENU_COMP_BRAILLE,
+    MENU_CLOCK_FIX,
     MENU_REFRESH,
     MENU_HELP,
     MENU_EXIT
@@ -109,6 +111,13 @@ static char g_resume_path[1024] = "";
 static double g_resume_pos = 0.0;
 static int g_first_focus_done = 0;
 
+static int g_clock_fix_pref = -1; /* -1 = ask, 0 = keep default, 1 = enable */
+static char g_clock_key[64] = "";
+static int g_clock_prompted_session = 0;
+static AudioClockInfo g_clock_prompt_info;
+static AppView g_clock_prompt_return_view = VIEW_TITLE;
+static int g_clock_prompt_sel = 0;
+
 static BreadBraille *g_cache_br = NULL;
 static char g_cache_text[512] = "";
 static int g_cache_computer = 0;
@@ -119,7 +128,7 @@ static size_t g_cache_count = 0;
 
 static const uint8_t SPINNER_CELLS[4] = { 0x01, 0x08, 0x10, 0x02 }; /* dots 1,4,5,2 */
 
-#define APP_VERSION "0.0.1"
+#define APP_VERSION "0.0.2"
 
 static const char HELP_TEXT[] =
     "bread-mp3 " APP_VERSION " Help\n"
@@ -149,6 +158,7 @@ static const char HELP_TEXT[] =
     "  Exit: Return to file picker\n\n"
     "Settings:\n"
     "  Menu (Dots 123456 or Tab; m in playback) opens Help.\n"
+    "  Clock workaround (in Menu when detected) corrects clock drift.\n"
     "  Note: Space+Dots 125 / Space+Dots 134 / Mantis Ctrl+M are not\n"
     "  wired on custom surfaces yet; Settings and position save.\n";
 
@@ -163,7 +173,8 @@ static const char *view_name(AppView v) {
         case VIEW_PICKER:   return "picker";
         case VIEW_TITLE:    return "title";
         case VIEW_TIME:     return "time";
-        case VIEW_PROGRESS: return "progress";
+        case VIEW_PROGRESS:     return "progress";
+        case VIEW_CLOCK_PROMPT: return "clock_prompt";
     }
     return "unknown";
 }
@@ -238,6 +249,8 @@ static void save_state(void) {
     fprintf(fp, "repeat=%d\n", (int)g_repeat);
     fprintf(fp, "shuffle=%d\n", g_shuffle ? 1 : 0);
     fprintf(fp, "comp_braille=%d\n", g_computer_braille ? 1 : 0);
+    fprintf(fp, "clock_fix=%d\n", g_clock_fix_pref);
+    fprintf(fp, "clock_key=%s\n", g_clock_key);
 
     if (fclose(fp) == 0) {
         if (rename(tmp, g_state_path) != 0) {
@@ -280,6 +293,11 @@ static void load_state(void) {
             g_shuffle = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "comp_braille") == 0) {
             g_computer_braille = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "clock_fix") == 0) {
+            int cf = atoi(v);
+            if (cf >= -1 && cf <= 1) g_clock_fix_pref = cf;
+        } else if (strcmp(k, "clock_key") == 0) {
+            snprintf(g_clock_key, sizeof(g_clock_key), "%.63s", v);
         }
     }
     fclose(fp);
@@ -905,17 +923,103 @@ static void open_help(BreadApp *app) {
     }
 }
 
+static void format_clock_key(const AudioClockInfo *ci, char *out, size_t cap) {
+    snprintf(out, cap, "%u:%u/%u", ci->nominal, ci->num, ci->den);
+}
+
+static void finish_clock_prompt(BreadApp *app, int enable_fix) {
+    char key[64];
+    format_clock_key(&g_clock_prompt_info, key, sizeof(key));
+    snprintf(g_clock_key, sizeof(g_clock_key), "%s", key);
+    g_clock_fix_pref = enable_fix ? 1 : 0;
+    audio_set_clock_fix_enabled(enable_fix ? 1 : 0);
+    save_state();
+
+    AppView ret = g_clock_prompt_return_view;
+    if (ret == VIEW_CLOCK_PROMPT) ret = VIEW_TITLE;
+    g_view = ret;
+    g_pan = 0;
+    clear_banner();
+    show_banner(app,
+                enable_fix ? "Clock fix On" : "Clock fix Off",
+                enable_fix ? "Clock workaround enabled" : "Keeping default clock");
+}
+
+static void activate_clock_prompt(BreadApp *app) {
+    if (g_clock_prompt_sel == 1) {
+        finish_clock_prompt(app, 1);
+    } else if (g_clock_prompt_sel == 2) {
+        finish_clock_prompt(app, 0);
+    } else {
+        g_clock_prompt_sel = 1;
+        reset_view_cursor();
+    }
+}
+
+static void sync_clock_policy(BreadApp *app) {
+    AudioClockInfo ci;
+    if (!audio_get_clock_info(&ci)) return;
+
+    if (!ci.drifted) {
+        if (audio_get_clock_fix_enabled()) {
+            audio_set_clock_fix_enabled(0);
+            app_log("clock: hw rate nominal; workaround auto-disabled");
+        }
+        return;
+    }
+
+    char key[64];
+    format_clock_key(&ci, key, sizeof(key));
+
+    if (g_clock_fix_pref != -1) {
+        int want = (g_clock_fix_pref == 1);
+        if (audio_get_clock_fix_enabled() != want) {
+            audio_set_clock_fix_enabled(want);
+            app_log("clock: applied saved pref=%d for %s ratio=%.6f",
+                    want, key, ci.ratio);
+        }
+        return;
+    }
+
+    if (g_view == VIEW_CLOCK_PROMPT) return;
+    if (g_clock_prompted_session) return;
+    if (bread_app_top(app) != 0) return;
+
+    BrtState st;
+    if (bread_app_state(app, &st) != 0 || !st.focused || !st.surface_current) return;
+
+    g_clock_prompted_session = 1;
+    g_clock_prompt_info = ci;
+    g_clock_prompt_return_view = (g_view == VIEW_CLOCK_PROMPT) ? VIEW_TITLE : g_view;
+    g_clock_prompt_sel = 0;
+    g_view = VIEW_CLOCK_PROMPT;
+    clear_banner();
+    reset_view_cursor();
+    app_log("clock: prompting user for %s drift=%.2f%%", key, ci.drift_pct);
+}
+
 static void open_menu(BreadApp *app) {
     if (bread_app_top(app) != 0) return;
+    AudioClockInfo ci;
+    int has_ci = audio_get_clock_info(&ci);
+    int show_clock_fix = (has_ci && ci.drifted) || g_clock_fix_pref != -1 || g_clock_key[0] != '\0';
     char repeat_lbl[32];
     char shuffle_lbl[32];
     char comp_lbl[32];
+    char clock_lbl[40] = "";
     snprintf(repeat_lbl, sizeof(repeat_lbl), "Repeat: %s", repeat_name(g_repeat));
     snprintf(shuffle_lbl, sizeof(shuffle_lbl), "Shuffle: %s", g_shuffle ? "On" : "Off");
     snprintf(comp_lbl, sizeof(comp_lbl), "Computer braille: %s",
              g_computer_braille ? "On" : "Off");
+    if (show_clock_fix) {
+        int cur_on = (has_ci && ci.drifted)
+                     ? audio_get_clock_fix_enabled()
+                     : (g_clock_fix_pref == 1);
+        snprintf(clock_lbl, sizeof(clock_lbl), "Clock workaround: %s",
+                 cur_on ? "On" : "Off");
+    }
 
-    BrtRow rows[8];
+    BrtRow rows[9];
     size_t n = 0;
 
     if (is_playback_view(g_view)) {
@@ -926,6 +1030,9 @@ static void open_menu(BreadApp *app) {
     rows[n++] = (BrtRow){ MENU_REPEAT, repeat_lbl };
     rows[n++] = (BrtRow){ MENU_SHUFFLE, shuffle_lbl };
     rows[n++] = (BrtRow){ MENU_COMP_BRAILLE, comp_lbl };
+    if (show_clock_fix) {
+        rows[n++] = (BrtRow){ MENU_CLOCK_FIX, clock_lbl };
+    }
     rows[n++] = (BrtRow){ MENU_REFRESH, "Refresh list" };
     rows[n++] = (BrtRow){ MENU_HELP, "Help" };
     rows[n++] = (BrtRow){ MENU_EXIT, "Exit player" };
@@ -959,6 +1066,30 @@ static void handle_menu_choice(BreadApp *app, uint32_t row_id) {
         case MENU_COMP_BRAILLE:
             toggle_computer_braille(app);
             break;
+        case MENU_CLOCK_FIX: {
+            AudioClockInfo ci;
+            int has_ci = audio_get_clock_info(&ci);
+            int cur_on = (has_ci && ci.drifted)
+                         ? audio_get_clock_fix_enabled()
+                         : (g_clock_fix_pref == 1);
+            int next_on = !cur_on;
+            if (has_ci && ci.drifted) {
+                format_clock_key(&ci, g_clock_key, sizeof(g_clock_key));
+            }
+            g_clock_fix_pref = next_on ? 1 : 0;
+            audio_set_clock_fix_enabled((has_ci && !ci.drifted) ? 0 : next_on);
+            save_state();
+            if (g_view == VIEW_CLOCK_PROMPT) {
+                AppView ret = g_clock_prompt_return_view;
+                if (ret == VIEW_CLOCK_PROMPT) ret = VIEW_TITLE;
+                g_view = ret;
+                g_pan = 0;
+            }
+            show_banner(app,
+                        next_on ? "Clock fix On" : "Clock fix Off",
+                        next_on ? "Clock workaround on" : "Clock workaround off");
+            break;
+        }
         case MENU_REFRESH:
             if (g_view == VIEW_PICKER && g_dir[0]) {
                 scan_dir(g_dir);
@@ -1135,6 +1266,26 @@ static void render_frame(BreadApp *app, int cells) {
         }
         frame.speech_text = g_speak_once ? speech : "";
         frame.context = g_speech_ctx;
+    } else if (g_view == VIEW_CLOCK_PROMPT) {
+        if (g_clock_prompt_sel == 0) {
+            double pct = g_clock_prompt_info.drift_pct;
+            const char *dir_word = (pct >= 0.0) ? "fast" : "slow";
+            double mag = (pct >= 0.0) ? pct : -pct;
+            snprintf(text, sizeof(text),
+                     "Audio clock runs %.1f%% %s. Enable workaround?",
+                     mag, dir_word);
+            snprintf(speech, sizeof(speech), "%s", text);
+        } else if (g_clock_prompt_sel == 1) {
+            snprintf(text, sizeof(text), "Enable workaround");
+            snprintf(speech, sizeof(speech), "Enable workaround");
+        } else {
+            snprintf(text, sizeof(text), "Keep default");
+            snprintf(speech, sizeof(speech), "Keep default");
+        }
+        frame.text = text;
+        frame.pan = g_pan;
+        frame.speech_text = g_speak_once ? speech : "";
+        frame.context = g_speech_ctx;
     } else { /* VIEW_PROGRESS */
         if (banner_now) {
             snprintf(text, sizeof(text), "%.63s", g_banner_text);
@@ -1298,7 +1449,9 @@ int main(void) {
                 } else if (ch == ' ' || ch == BLANK_CELL) {
                     toggle_playback_global(app);
                 } else if (ch == DOT8_CELL) {
-                    if (g_view == VIEW_STORAGE || g_view == VIEW_PICKER) {
+                    if (g_view == VIEW_CLOCK_PROMPT) {
+                        activate_clock_prompt(app);
+                    } else if (g_view == VIEW_STORAGE || g_view == VIEW_PICKER) {
                         activate_current_item(app);
                     } else {
                         toggle_playback_global(app);
@@ -1360,7 +1513,9 @@ int main(void) {
                     }
                 }
             } else if (ev.kind == BRT_INPUT_ROUTE) {
-                if (g_view == VIEW_STORAGE || g_view == VIEW_PICKER) {
+                if (g_view == VIEW_CLOCK_PROMPT) {
+                    activate_clock_prompt(app);
+                } else if (g_view == VIEW_STORAGE || g_view == VIEW_PICKER) {
                     activate_current_item(app);
                 } else if (g_view == VIEW_PROGRESS && cells > 1) {
                     double pct = (double)ev.value / (double)(cells - 1);
@@ -1378,7 +1533,9 @@ int main(void) {
                     open_menu(app);
                 } else if (ev.command == BRT_COMMAND_BACK) {
                     clear_banner();
-                    if (is_playback_view(g_view)) {
+                    if (g_view == VIEW_CLOCK_PROMPT) {
+                        finish_clock_prompt(app, 0);
+                    } else if (is_playback_view(g_view)) {
                         if (g_dir[0]) g_view = VIEW_PICKER;
                         else { scan_storage(app); g_view = VIEW_STORAGE; }
                         reset_view_cursor();
@@ -1399,14 +1556,19 @@ int main(void) {
                         bread_app_home(app);
                     }
                 } else if (ev.command == BRT_COMMAND_SELECT) {
-                    if (g_view == VIEW_STORAGE || g_view == VIEW_PICKER) {
+                    if (g_view == VIEW_CLOCK_PROMPT) {
+                        activate_clock_prompt(app);
+                    } else if (g_view == VIEW_STORAGE || g_view == VIEW_PICKER) {
                         activate_current_item(app);
                     } else {
                         toggle_playback_global(app);
                     }
                 } else if (ev.command == BRT_COMMAND_PREVIOUS || ev.command == BRT_COMMAND_NEXT) {
                     int dir = (ev.command == BRT_COMMAND_NEXT) ? 1 : -1;
-                    if (g_view == VIEW_STORAGE) {
+                    if (g_view == VIEW_CLOCK_PROMPT) {
+                        g_clock_prompt_sel = (g_clock_prompt_sel + dir + 3) % 3;
+                        reset_view_cursor();
+                    } else if (g_view == VIEW_STORAGE) {
                         if (g_drive_count > 0) {
                             g_drive_sel = (g_drive_sel + dir + g_drive_count) % g_drive_count;
                             reset_view_cursor();
@@ -1424,7 +1586,10 @@ int main(void) {
                 } else if (ev.command == BRT_COMMAND_PAN_LEFT) {
                     pan_move(-1);
                 } else if (ev.command == BRT_COMMAND_FIRST) {
-                    if (g_view == VIEW_STORAGE) {
+                    if (g_view == VIEW_CLOCK_PROMPT) {
+                        g_clock_prompt_sel = 0;
+                        reset_view_cursor();
+                    } else if (g_view == VIEW_STORAGE) {
                         if (g_drive_count > 0) { g_drive_sel = 0; reset_view_cursor(); }
                     } else if (g_view == VIEW_PICKER) {
                         if (g_entry_count > 0) { g_selected = 0; reset_view_cursor(); }
@@ -1432,7 +1597,10 @@ int main(void) {
                         set_playback_view(VIEW_TITLE);
                     }
                 } else if (ev.command == BRT_COMMAND_LAST) {
-                    if (g_view == VIEW_STORAGE) {
+                    if (g_view == VIEW_CLOCK_PROMPT) {
+                        g_clock_prompt_sel = 2;
+                        reset_view_cursor();
+                    } else if (g_view == VIEW_STORAGE) {
                         if (g_drive_count > 0) { g_drive_sel = g_drive_count - 1; reset_view_cursor(); }
                     } else if (g_view == VIEW_PICKER) {
                         if (g_entry_count > 0) { g_selected = g_entry_count - 1; reset_view_cursor(); }
@@ -1442,6 +1610,8 @@ int main(void) {
                 }
             }
         }
+
+        sync_clock_policy(app);
 
         if (bread_app_top(app) == 0) {
             BrtState st;

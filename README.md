@@ -4,7 +4,7 @@ A minimalist local MP3 player for Bread OS braille readers.
 
 **Authorship and Status:** Written with AI (**Gemini Helium High**) and
 has not been independently audited or fact-checked. Versioned strictly
-as `0.0.x` pre-releases (current: `0.0.1-1`).
+as `0.0.x` pre-releases (current: `0.0.2-1`).
 
 ## Features
 
@@ -24,8 +24,7 @@ as `0.0.x` pre-releases (current: `0.0.1-1`).
 - Local, unencrypted `.mp3` files only (no M4A/AAC, streaming, or DRM).
 - Tested on a 20-cell NLS eReader (NLS eReader 3.1.0, glibc 2.26).
   Other display widths and Mantis Q40 are untested.
-- On the NLS eReader built-in speaker, clean 320 kbps tracks sound
-  brighter than on headphones; that is hardware speaker voicing.
+- Audio playback on the NLS eReader requires headphones to be plugged in.
 
 ## Controls
 

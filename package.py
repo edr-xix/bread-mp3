@@ -11,10 +11,10 @@ import tempfile
 
 BASE = Path(__file__).resolve().parent
 PACKAGE = 'bread-mp3'
-VERSION = '0.0.1-1'
+VERSION = '0.0.2-1'
 ARCHITECTURE = 'armv7-3.2'
 DEPENDS = 'bread-app-runtime (>= 0.4-2), bread-menuext (>= 0.3-2)'
-MAINTAINER = 'Elwin Rivera'
+MAINTAINER = 'edr-xix <support@fstab.uk>'
 
 
 def archive(files):
